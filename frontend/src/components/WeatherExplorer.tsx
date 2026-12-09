@@ -64,8 +64,12 @@ export default function WeatherExplorer({
 
           <Select
             value={selectedRoute.route_id}
-            onValueChange={onSelectedRouteChange}
-          >
+            onValueChange={(value) => {
+                if (value !== null) {
+                onSelectedRouteChange(value);
+                }
+            }}
+            >
             <SelectTrigger id="map-route" className="w-full">
               <SelectValue placeholder="Select route" />
             </SelectTrigger>

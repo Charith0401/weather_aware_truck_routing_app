@@ -90,8 +90,6 @@ The application does not currently persist users, trips, or route-analysis resul
 | Icons | Lucide React |
 | Maps | Google Maps JavaScript API, Advanced Markers, Geometry library |
 | Backend | Python, Django |
-| HTTP client | `requests` |
-| Concurrency | `concurrent.futures.ThreadPoolExecutor` |
 | Production application server | Gunicorn |
 | Routing provider | Google Routes API |
 | Weather provider | Google Weather API |
