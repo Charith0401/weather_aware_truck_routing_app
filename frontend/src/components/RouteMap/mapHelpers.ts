@@ -1,3 +1,8 @@
+import type {
+    CheckpointAssessment,
+    RiskCategory,
+  } from "../../services/routeAnalysis";
+  
 export interface RiskAppearance {
     color: string;
     label: string;

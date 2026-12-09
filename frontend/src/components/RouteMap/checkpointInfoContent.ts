@@ -1,3 +1,10 @@
+import type { CheckpointAssessment } from "../../services/routeAnalysis";
+
+import {
+  formatEstimatedArrival,
+  type RiskAppearance,
+} from "./mapHelpers";
+
 export function createCheckpointInfoContent(
     checkpoint: CheckpointAssessment,
     appearance: RiskAppearance,

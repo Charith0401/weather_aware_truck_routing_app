@@ -270,6 +270,7 @@ const API_BASE_URL = (
   
       throw new Error(
         "Unable to connect to the Django backend. Please check that the server is running.",
+        { cause: error },
       );
     }
   
@@ -284,15 +285,26 @@ const API_BASE_URL = (
     }
   
     if (!response.ok) {
-        const apiError = data?.error;
+        const apiError =
+          typeof data === "object" && data !== null && "error" in data
+            ? data.error
+            : undefined;
       
         if (
           typeof apiError === "object" &&
           apiError !== null &&
+          "code" in apiError &&
           apiError.code === "ROUTE_TOO_SHORT"
         ) {
-          const minimumDistance = apiError.minimum_distance_miles ?? 10;
-          const shortestDistance = apiError.shortest_route_distance_miles;
+          const minimumDistance =
+            "minimum_distance_miles" in apiError &&
+            typeof apiError.minimum_distance_miles === "number"
+              ? apiError.minimum_distance_miles
+              : 10;
+          const shortestDistance =
+            "shortest_route_distance_miles" in apiError
+              ? apiError.shortest_route_distance_miles
+              : undefined;
       
           const actualDistanceMessage =
             typeof shortestDistance === "number"
@@ -312,6 +324,7 @@ const API_BASE_URL = (
             ? apiError
             : typeof apiError === "object" &&
                 apiError !== null &&
+                "message" in apiError &&
                 typeof apiError.message === "string"
               ? apiError.message
               : "We couldn't complete the route analysis. Please try again.";
