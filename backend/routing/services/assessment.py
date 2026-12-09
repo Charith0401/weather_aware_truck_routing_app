@@ -6,6 +6,10 @@ from .weather_risk import evaluate_weather_risk
 from .google_weather import get_hourly_forecast
 import math
 from concurrent.futures import ThreadPoolExecutor
+import logging
+import time
+
+logger = logging.getLogger(__name__)
 
 RISK_SCORES = {
     "LOW": 1,
@@ -296,6 +300,212 @@ def build_heatmap_forecasts(
 
 
 
+
+def _evaluate_one_checkpoint(
+    checkpoint: dict,
+    load_weight_lbs: float,
+    departure_time: str,
+    hours: int,
+    heatmap_hours: int,
+) -> dict:
+    """
+    Retrieve and evaluate weather for one checkpoint.
+
+    Also captures internal performance metrics.
+    """
+
+    worker_started = time.perf_counter()
+
+    # Retrieve weather for this checkpoint.
+    weather = get_hourly_forecast(
+        latitude=checkpoint["latitude"],
+        longitude=checkpoint["longitude"],
+        hours=hours,
+    )
+
+    # Capture HTTP metrics from Google Weather retrieval.
+    request_metrics = weather.get("_request_metrics", {})
+
+    page_count = request_metrics.get("page_count", 0)
+    http_seconds = request_metrics.get("http_seconds", 0.0)
+
+    forecast_hours = weather.get("forecastHours", [])
+
+    # Evaluate weather at the truck's estimated arrival time.
+    assessment = evaluate_checkpoint_weather(
+        checkpoint=checkpoint,
+        forecast_hours=forecast_hours,
+        load_weight_lbs=load_weight_lbs,
+    )
+
+    # Preserve hourly forecasts for the frontend heatmap.
+    heatmap_data = build_heatmap_forecasts(
+        forecast_hours=forecast_hours,
+        departure_time=departure_time,
+        load_weight_lbs=load_weight_lbs,
+        heatmap_hours=heatmap_hours,
+    )
+
+    assessment.update(heatmap_data)
+
+    worker_seconds = time.perf_counter() - worker_started
+
+    return {
+        "assessment": assessment,
+        "metrics": {
+            "page_count": page_count,
+            "http_seconds": http_seconds,
+            "worker_seconds": worker_seconds,
+        },
+    }
+
+
+
+def evaluate_routes_weather(
+    route_checkpoints: list[list[dict]],
+    load_weight_lbs: float,
+    departure_time: str,
+    hours: int,
+    heatmap_hours: int = 48,
+    max_workers: int = 16,
+) -> list[dict]:
+    """
+    Evaluate checkpoints belonging to multiple routes using
+    one shared ThreadPoolExecutor.
+
+    Captures aggregate performance metrics for the entire
+    weather evaluation.
+    """
+
+    if not isinstance(route_checkpoints, list):
+        raise TypeError("route_checkpoints must be a list.")
+
+    if any(not isinstance(group, list) for group in route_checkpoints):
+        raise TypeError("Each route's checkpoints must be a list.")
+
+    if (
+        isinstance(max_workers, bool)
+        or not isinstance(max_workers, int)
+        or not 1 <= max_workers <= 16
+    ):
+        raise ValueError("max_workers must be between 1 and 16.")
+
+    # Flatten all route checkpoint groups.
+    all_checkpoints = [
+        checkpoint
+        for checkpoints in route_checkpoints
+        for checkpoint in checkpoints
+    ]
+
+    def worker(checkpoint: dict) -> dict:
+        return _evaluate_one_checkpoint(
+            checkpoint=checkpoint,
+            load_weight_lbs=load_weight_lbs,
+            departure_time=departure_time,
+            hours=hours,
+            heatmap_hours=heatmap_hours,
+        )
+
+    # -------------------------------------------------
+    # Execute all checkpoint evaluations concurrently
+    # -------------------------------------------------
+
+    evaluation_started = time.perf_counter()
+
+    with ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="weather",
+    ) as executor:
+
+        worker_results = list(
+            executor.map(worker, all_checkpoints)
+        )
+
+    evaluation_seconds = time.perf_counter() - evaluation_started
+
+    # -------------------------------------------------
+    # Extract assessments and aggregate performance metrics
+    # -------------------------------------------------
+
+    all_assessments = [
+        result["assessment"]
+        for result in worker_results
+    ]
+
+    total_pages = sum(
+        result["metrics"]["page_count"]
+        for result in worker_results
+    )
+
+    total_http_seconds = sum(
+        result["metrics"]["http_seconds"]
+        for result in worker_results
+    )
+
+    total_worker_seconds = sum(
+        result["metrics"]["worker_seconds"]
+        for result in worker_results
+    )
+
+    slowest_worker_seconds = max(
+        (
+            result["metrics"]["worker_seconds"]
+            for result in worker_results
+        ),
+        default=0.0,
+    )
+
+    # -------------------------------------------------
+    # Log aggregate performance information
+    # -------------------------------------------------
+
+    checkpoint_count = len(all_checkpoints)
+
+    logger.info(
+        (
+            "Weather evaluation completed | "
+            "routes=%d | "
+            "checkpoints=%d | "
+            "workers=%d | "
+            "http_requests=%d | "
+            "evaluation_wall_seconds=%.2f | "
+            "cumulative_http_seconds=%.2f | "
+            "total_worker_seconds=%.2f | "
+            "slowest_worker_seconds=%.2f"
+        ),
+        len(route_checkpoints),
+        checkpoint_count,
+        max_workers,
+        total_pages,
+        evaluation_seconds,
+        total_http_seconds,
+        total_worker_seconds,
+        slowest_worker_seconds,
+    )
+
+    # -------------------------------------------------
+    # Reconstruct the original route grouping
+    # -------------------------------------------------
+
+    route_results = []
+    cursor = 0
+
+    for checkpoints in route_checkpoints:
+        end = cursor + len(checkpoints)
+
+        route_assessments = all_assessments[cursor:end]
+
+        route_results.append({
+            "checkpoint_count": len(route_assessments),
+            "assessments": route_assessments,
+        })
+
+        cursor = end
+
+    return route_results
+
+
+
 def evaluate_route_weather(
     checkpoints: list[dict],
     load_weight_lbs: float,
@@ -305,69 +515,22 @@ def evaluate_route_weather(
     max_workers: int = 8,
 ) -> dict:
     """
-    Retrieve weather and evaluate multiple checkpoints concurrently.
+    Backwards-compatible wrapper for evaluating one route.
 
-    max_workers controls how many checkpoint weather retrievals
-    can execute simultaneously.
+    Existing callers can continue using this function.
     """
 
-    if (
-        isinstance(max_workers, bool)
-        or not isinstance(max_workers, int)
-        or not 1 <= max_workers <= 16
-    ):
-        raise ValueError("max_workers must be between 1 and 16.")
-
-    def evaluate_one_checkpoint(checkpoint: dict) -> dict:
-
-        # Each worker retrieves weather for one location.
-        weather = get_hourly_forecast(
-            latitude=checkpoint["latitude"],
-            longitude=checkpoint["longitude"],
-            hours=hours,
-        )
-
-        forecast_hours = weather.get("forecastHours", [])
-
-        # Evaluate weather at the truck's estimated arrival time.
-        assessment = evaluate_checkpoint_weather(
-            checkpoint=checkpoint,
-            forecast_hours=forecast_hours,
-            load_weight_lbs=load_weight_lbs,
-        )
-
-        # Preserve hourly forecasts for the frontend heatmap.
-        heatmap_data = build_heatmap_forecasts(
-            forecast_hours=forecast_hours,
-            departure_time=departure_time,
-            load_weight_lbs=load_weight_lbs,
-            heatmap_hours=heatmap_hours,
-        )
-
-        assessment.update(heatmap_data)
-
-        return assessment
-
-    # -------------------------------------------------
-    # Execute checkpoint assessments concurrently
-    # -------------------------------------------------
-
-    with ThreadPoolExecutor(
+    results = evaluate_routes_weather(
+        route_checkpoints=[checkpoints],
+        load_weight_lbs=load_weight_lbs,
+        departure_time=departure_time,
+        hours=hours,
+        heatmap_hours=heatmap_hours,
         max_workers=max_workers,
-        thread_name_prefix="weather",
-    ) as executor:
+    )
 
-        assessments = list(
-            executor.map(
-                evaluate_one_checkpoint,
-                checkpoints,
-            )
-        )
+    return results[0]
 
-    return {
-        "checkpoint_count": len(checkpoints),
-        "assessments": assessments,
-    }
 
 
 

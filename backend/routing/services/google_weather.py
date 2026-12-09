@@ -11,6 +11,10 @@ MAX_PAGE_SIZE = 24
 MAX_FORECAST_HOURS = 240
 
 
+
+import time
+
+
 def get_hourly_forecast(
     latitude: float,
     longitude: float,
@@ -37,32 +41,58 @@ def get_hourly_forecast(
     forecast_hours = []
     time_zone = None
 
-    while True:
-        response = requests.get(
-            WEATHER_FORECAST_URL,
-            params=params,
-            timeout=30,
-        )
+    page_count = 0
+    total_http_seconds = 0.0
 
-        if not response.ok:
-            raise RuntimeError(
-                f"Google Weather API error "
-                f"({response.status_code}): {response.text}"
+    # Reuse the HTTP connection across pagination requests
+    # for this checkpoint.
+    with requests.Session() as session:
+
+        while True:
+            request_started = time.perf_counter()
+
+            response = session.get(
+                WEATHER_FORECAST_URL,
+                params=params,
+                timeout=30,
             )
 
-        data = response.json()
+            total_http_seconds += (
+                time.perf_counter() - request_started
+            )
 
-        forecast_hours.extend(data.get("forecastHours", []))
-        time_zone = data.get("timeZone", time_zone)
+            page_count += 1
 
-        next_page_token = data.get("nextPageToken")
+            if not response.ok:
+                raise RuntimeError(
+                    f"Google Weather API error "
+                    f"({response.status_code}): {response.text}"
+                )
 
-        if not next_page_token:
-            break
+            data = response.json()
 
-        params["pageToken"] = next_page_token
+            forecast_hours.extend(
+                data.get("forecastHours", [])
+            )
+
+            time_zone = data.get("timeZone", time_zone)
+
+            next_page_token = data.get("nextPageToken")
+
+            if not next_page_token:
+                break
+
+            params["pageToken"] = next_page_token
 
     return {
         "forecastHours": forecast_hours,
         "timeZone": time_zone,
+
+        # Internal performance metadata.
+        # The assessment service will consume this;
+        # it will not be included in the frontend API response.
+        "_request_metrics": {
+            "page_count": page_count,
+            "http_seconds": total_http_seconds,
+        },
     }

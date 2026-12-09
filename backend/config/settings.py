@@ -35,12 +35,12 @@ ALLOWED_HOSTS = [
     "localhost",
     "127.0.0.1",
     "testserver",
-    "weather-aware-truck-routing-app-backend.onrender.com"
+    "https://weather-aware-truck-routing-app-backend.onrender.com"
 ]
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
-    "weather-aware-truck-routing-app-backend.onrender.com"
+    "https://weather-aware-truck-routing-app-backend.onrender.com"
 ]
 
 
@@ -140,3 +140,34 @@ STATIC_URL = "static/"
 # https://docs.djangoproject.com/en/5.0/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+
+    "formatters": {
+        "application": {
+            "format": (
+                "{levelname} {asctime} "
+                "{name}: {message}"
+            ),
+            "style": "{",
+        },
+    },
+
+    "handlers": {
+        "app_console": {
+            "class": "logging.StreamHandler",
+            "level": "INFO",
+            "formatter": "application",
+        },
+    },
+
+    "loggers": {
+        "routing": {
+            "handlers": ["app_console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}

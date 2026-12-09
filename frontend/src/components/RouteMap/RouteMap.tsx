@@ -2,7 +2,6 @@
 import { useEffect, useRef, useState } from "react";
 
 import { loadGoogleMaps } from "../../lib/googleMaps";
-import "./RouteMap.css";
 
 import type {
   AnalysedRoute,
@@ -18,8 +17,6 @@ import {
 import {
   createCheckpointInfoContent,
 } from "./checkpointInfoContent";
-
-import "./RouteMap.css";
 
 interface RouteMapProps {
   routes: AnalysedRoute[];
@@ -406,21 +403,29 @@ export default function RouteMap({
     }, [selectedHour, map, libraries, routes, selectedRouteId]);
 
     if (mapError) {
-        return (
-        <div className="map-error" role="alert">
-        <strong>Unable to load Google Maps</strong>
-        <p>{mapError}</p>
+      return (
+        <div
+          className="rounded-[10px] border border-[#f0c6c6] bg-[#fff5f5] p-[22px] text-[#982c2c]"
+          role="alert"
+        >
+          <strong className="text-sm font-semibold">
+            Unable to load Google Maps
+          </strong>
+    
+          <p className="mt-[7px] text-xs leading-[1.6]">
+            {mapError}
+          </p>
         </div>
-        );
+      );
     }
 
     return (
-        <div className="route-map-wrapper">
-            <div
-            ref={mapElementRef}
-            className="route-map"
-            aria-label="Map showing alternative routes and checkpoint weather risks"
-            />
-        </div>
+      <div className="h-[380px] w-full overflow-hidden rounded-[11px] border border-[#e1e7ef] bg-[#e9edf2] sm:h-[480px]">
+        <div
+          ref={mapElementRef}
+          className="h-full min-h-[360px] w-full"
+          aria-label="Map showing alternative routes and checkpoint weather risks"
+        />
+      </div>
     );
 }

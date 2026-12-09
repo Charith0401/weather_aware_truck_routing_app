@@ -8,6 +8,7 @@ from routing.exceptions import RouteTooShortError
 
 from .assessment import (
     evaluate_route_weather,
+    evaluate_routes_weather,
     aggregate_route_risk,
     recommend_routes,
 )
@@ -88,26 +89,22 @@ def calculate_required_forecast_hours(
     return max(1, hours_needed)
 
 
-def analyze_single_route(
+
+def prepare_single_route(
     route: dict,
     route_number: int,
     departure_time: str,
-    load_weight_lbs: float,
     checkpoint_interval_miles: int,
-    forecast_horizon_hours: int,
-    slider_hours: int,
     checkpoint_limit: int | None = None,
 ) -> dict:
     """
-    Process one Google alternative route.
+    Prepare one route for weather assessment.
 
     1. Generate checkpoints.
     2. Calculate checkpoint ETAs.
-    3. Retrieve and evaluate weather.
-    4. Aggregate route-level risk.
+    3. Return the prepared route data.
 
-    checkpoint_limit is an optional development/testing limit.
-    Production analysis should leave it as None.
+    No weather API requests are made here.
     """
 
     encoded_polyline = (
@@ -130,9 +127,7 @@ def analyze_single_route(
 
     all_checkpoints = checkpoint_result["checkpoints"]
 
-    # Optional limit for inexpensive integration tests.
     if checkpoint_limit is not None:
-
         if (
             isinstance(checkpoint_limit, bool)
             or not isinstance(checkpoint_limit, int)
@@ -142,46 +137,61 @@ def analyze_single_route(
                 "checkpoint_limit must be a positive integer."
             )
 
-        checkpoints_to_evaluate = all_checkpoints[:checkpoint_limit]
-
-    else:
-        checkpoints_to_evaluate = all_checkpoints
-
     # -------------------------------------------------
     # 2. Calculate checkpoint arrival times
     # -------------------------------------------------
 
-    result = estimate_checkpoint_arrival_times(
+    eta_result = estimate_checkpoint_arrival_times(
         checkpoint_result=checkpoint_result,
         departure_time=departure_time,
         route_duration=route["duration"],
     )
 
-    # Keep the ETA information aligned with the checkpoints
-    # selected for weather evaluation.
+    checkpoints_to_evaluate = eta_result["checkpoints"]
+
     if checkpoint_limit is not None:
-        checkpoints_to_evaluate = result["checkpoints"][:checkpoint_limit]
-    else:
-        checkpoints_to_evaluate = result["checkpoints"]
+        checkpoints_to_evaluate = checkpoints_to_evaluate[
+            :checkpoint_limit
+        ]
 
     # -------------------------------------------------
-    # 3. Retrieve weather and evaluate checkpoint risks
+    # 3. Return prepared route data
     # -------------------------------------------------
 
-    route_weather = evaluate_route_weather(
-        checkpoints=checkpoints_to_evaluate,
-        load_weight_lbs=load_weight_lbs,
-        departure_time=departure_time,
-        hours=forecast_horizon_hours,
-        heatmap_hours=slider_hours,
-    )
+    return {
+        "route": route,
+        "route_number": route_number,
+        "encoded_polyline": encoded_polyline,
+        "checkpoint_count": len(all_checkpoints),
+        "checkpoints": checkpoints_to_evaluate,
+        "geometry_distance_meters": (
+            eta_result["geometry_distance_meters"]
+        ),
+    }
+
+
+def finalize_single_route(
+    prepared_route: dict,
+    route_weather: dict,
+    checkpoint_interval_miles: int,
+) -> dict:
+    """
+    Finalize one prepared route after its weather assessments
+    have been retrieved.
+
+    1. Aggregate route-level risk.
+    2. Construct the route response.
+    """
+
+    route = prepared_route["route"]
 
     # -------------------------------------------------
-    # 4. Aggregate route-level risk
+    # 1. Aggregate route-level risk
     # -------------------------------------------------
 
     route_distance_miles = (
-        result["geometry_distance_meters"] / METERS_PER_MILE
+        prepared_route["geometry_distance_meters"]
+        / METERS_PER_MILE
     )
 
     route_summary = aggregate_route_risk(
@@ -191,7 +201,7 @@ def analyze_single_route(
     )
 
     # -------------------------------------------------
-    # 5. Prepare route information
+    # 2. Prepare route information
     # -------------------------------------------------
 
     route_labels = route.get("routeLabels", [])
@@ -205,7 +215,7 @@ def analyze_single_route(
     duration_seconds = parse_google_duration(route["duration"])
 
     return {
-        "route_id": f"route_{route_number}",
+        "route_id": f"route_{prepared_route['route_number']}",
         "route_label": route_label,
 
         "distance_miles": round(route_distance_miles, 2),
@@ -216,15 +226,57 @@ def analyze_single_route(
 
         "static_duration": route.get("staticDuration"),
 
-        "encoded_polyline": encoded_polyline,
+        "encoded_polyline": prepared_route["encoded_polyline"],
 
-        "checkpoint_count": len(all_checkpoints),
-        "evaluated_checkpoint_count": len(route_weather["assessments"]),
+        "checkpoint_count": prepared_route["checkpoint_count"],
+        "evaluated_checkpoint_count": len(
+            route_weather["assessments"]
+        ),
 
         "checkpoints": route_weather["assessments"],
 
         "summary": route_summary,
     }
+
+
+def analyze_single_route(
+    route: dict,
+    route_number: int,
+    departure_time: str,
+    load_weight_lbs: float,
+    checkpoint_interval_miles: int,
+    forecast_horizon_hours: int,
+    slider_hours: int,
+    checkpoint_limit: int | None = None,
+) -> dict:
+    """
+    Backwards-compatible function for analysing one route.
+
+    The main analyze_routes() orchestrator uses the shared
+    worker pool across all routes instead.
+    """
+
+    prepared_route = prepare_single_route(
+        route=route,
+        route_number=route_number,
+        departure_time=departure_time,
+        checkpoint_interval_miles=checkpoint_interval_miles,
+        checkpoint_limit=checkpoint_limit,
+    )
+
+    route_weather = evaluate_route_weather(
+        checkpoints=prepared_route["checkpoints"],
+        load_weight_lbs=load_weight_lbs,
+        departure_time=departure_time,
+        hours=forecast_horizon_hours,
+        heatmap_hours=slider_hours,
+    )
+
+    return finalize_single_route(
+        prepared_route=prepared_route,
+        route_weather=route_weather,
+        checkpoint_interval_miles=checkpoint_interval_miles,
+    )
 
 
 def analyze_routes(
@@ -283,7 +335,7 @@ def analyze_routes(
         )
 
     routes = eligible_routes
-    
+
     if not routes:
         raise RuntimeError(
             "Google Routes API did not return any routes."
@@ -301,22 +353,56 @@ def analyze_routes(
     )
 
     # -------------------------------------------------
-    # 2. Analyse each alternative route
+    # 2. Prepare all alternative routes
+    # -------------------------------------------------
+
+    prepared_routes = []
+
+    for index, route in enumerate(routes, start=1):
+
+        prepared_route = prepare_single_route(
+            route=route,
+            route_number=index,
+            departure_time=departure_time,
+            checkpoint_interval_miles=checkpoint_interval_miles,
+            checkpoint_limit=checkpoint_limit,
+        )
+
+        prepared_routes.append(prepared_route)
+
+
+    # -------------------------------------------------
+    # 3. Evaluate every route's checkpoints concurrently
+    # -------------------------------------------------
+
+    route_weather_results = evaluate_routes_weather(
+        route_checkpoints=[
+            prepared_route["checkpoints"]
+            for prepared_route in prepared_routes
+        ],
+        load_weight_lbs=load_weight_lbs,
+        departure_time=departure_time,
+        hours=forecast_horizon_hours,
+        heatmap_hours=slider_hours,
+        max_workers=16,
+    )
+
+
+    # -------------------------------------------------
+    # 4. Reassemble individual route results
     # -------------------------------------------------
 
     analysed_routes = []
 
-    for index, route in enumerate(routes, start=1):
+    for prepared_route, route_weather in zip(
+        prepared_routes,
+        route_weather_results,
+    ):
 
-        route_result = analyze_single_route(
-            route=route,
-            route_number=index,
-            departure_time=departure_time,
-            load_weight_lbs=load_weight_lbs,
+        route_result = finalize_single_route(
+            prepared_route=prepared_route,
+            route_weather=route_weather,
             checkpoint_interval_miles=checkpoint_interval_miles,
-            forecast_horizon_hours=forecast_horizon_hours,
-            slider_hours=slider_hours,
-            checkpoint_limit=checkpoint_limit,
         )
 
         analysed_routes.append(route_result)
