@@ -1,0 +1,104 @@
+.checkpoint-popup {
+    width: 300px;
+    max-width: calc(100vw - 80px);
+    padding: 4px;
+    box-sizing: border-box;
+    color: #0f172a;
+    font-family: inherit;
+  }
+  
+  .checkpoint-popup__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  
+  .checkpoint-popup__title {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  
+  .checkpoint-popup__badge {
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  
+  .checkpoint-popup__badge--low {
+    background: #dcfce7;
+    color: #166534;
+  }
+  
+  .checkpoint-popup__badge--moderate {
+    background: #fef3c7;
+    color: #92400e;
+  }
+  
+  .checkpoint-popup__badge--high {
+    background: #ffedd5;
+    color: #9a3412;
+  }
+  
+  .checkpoint-popup__badge--severe,
+  .checkpoint-popup__badge--no-travel {
+    background: #fee2e2;
+    color: #991b1b;
+  }
+  
+  .checkpoint-popup__badge--partial {
+    background: #fef3c7;
+    color: #92400e;
+  }
+  
+  .checkpoint-popup__badge--unavailable {
+    background: #e2e8f0;
+    color: #334155;
+  }
+  
+  .checkpoint-popup__distance {
+    margin: 5px 0 14px;
+    font-size: 12px;
+    color: #64748b;
+  }
+  
+  .checkpoint-popup__assessment {
+    padding: 12px;
+    border-radius: 9px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+  }
+  
+  .checkpoint-popup__section-label {
+    display: block;
+    margin-bottom: 7px;
+    color: #64748b;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+  
+  .checkpoint-popup__details {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+    color: #334155;
+  }
+  
+  .checkpoint-popup__footer {
+    display: flex;
+    flex-direction: column;
+    padding-top: 12px;
+    margin-top: 12px;
+    border-top: 1px solid #e2e8f0;
+  }
+  
+  .checkpoint-popup__arrival {
+    font-size: 12px;
+    font-weight: 600;
+    color: #0f172a;
+  }
