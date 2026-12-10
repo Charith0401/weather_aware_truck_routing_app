@@ -41,7 +41,7 @@ def get_routes(origin, destination, departure_time):
             "address": destination,
         },
         "travelMode": "DRIVE",
-        "routingPreference": "TRAFFIC_AWARE",
+        "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
         "computeAlternativeRoutes": True,
         "departureTime": departure_time,
         "polylineQuality": "HIGH_QUALITY",
