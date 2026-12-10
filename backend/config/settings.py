@@ -35,12 +35,12 @@ ALLOWED_HOSTS = [
     "localhost",
     "127.0.0.1",
     "testserver",
-    "https://weather-aware-truck-routing-app-ud66.onrender.com"
+    "weather-aware-truck-routing-app-backend.onrender.com"
 ]
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
-    "https://weather-aware-truck-routing-app-ud66.onrender.com/"
+    "https://weather-aware-truck-routing-app-ud66.onrender.com"
 ]
 
 
