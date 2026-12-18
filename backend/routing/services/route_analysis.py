@@ -8,7 +8,7 @@ from routing.exceptions import RouteTooShortError
 
 from .assessment import (
     evaluate_route_weather,
-    evaluate_routes_weather,
+    evaluate_routes_weather_open_meteo,
     aggregate_route_risk,
     recommend_routes,
 )
@@ -88,6 +88,101 @@ def calculate_required_forecast_hours(
 
     return max(1, hours_needed)
 
+
+def calculate_required_open_meteo_forecast_hours(
+    departure_time: str,
+    slider_hours: int,
+    max_route_duration_seconds: float,
+) -> int:
+    """
+    Calculate the number of hourly intervals Open-Meteo must return.
+
+    Forecasts start at the beginning of the departure hour.
+
+    We need coverage for:
+      1. The complete departure-relative heatmap window.
+      2. The latest checkpoint arrival across the available routes.
+      3. The following timestamp needed for precipitation matching.
+    """
+
+    if not isinstance(departure_time, str):
+        raise ValueError("departure_time must be a timestamp string.")
+
+    try:
+        departure = datetime.fromisoformat(
+            departure_time.replace("Z", "+00:00")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid departure timestamp: {departure_time}"
+        ) from exc
+
+    if departure.tzinfo is None or departure.utcoffset() is None:
+        raise ValueError("Departure time must include a timezone.")
+
+    if (
+        isinstance(slider_hours, bool)
+        or not isinstance(slider_hours, int)
+        or not 1 <= slider_hours <= 48
+    ):
+        raise ValueError("slider_hours must be between 1 and 48.")
+
+    if isinstance(max_route_duration_seconds, bool):
+        raise ValueError("Route duration must be numeric.")
+
+    try:
+        max_route_duration_seconds = float(max_route_duration_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Route duration must be numeric.") from exc
+
+    if (
+        not math.isfinite(max_route_duration_seconds)
+        or max_route_duration_seconds <= 0
+    ):
+        raise ValueError("Route duration must be positive and finite.")
+
+    departure_utc = departure.astimezone(timezone.utc)
+
+    # Open-Meteo starts at the beginning of the departure hour.
+    forecast_start = departure_utc.replace(
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+    # Cover whichever is longer: the heatmap or the longest route.
+    required_duration_hours = max(
+        float(slider_hours),
+        max_route_duration_seconds / 3600,
+    )
+
+    latest_required_time = departure_utc + timedelta(
+        hours=required_duration_hours
+    )
+
+    # Precipitation at this timestamp covers the preceding hour.
+    latest_precipitation_timestamp = (
+        latest_required_time.replace(
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+        + timedelta(hours=1)
+    )
+
+    forecast_hours = int(
+        (
+            latest_precipitation_timestamp - forecast_start
+        ).total_seconds() / 3600
+    )
+
+    if not 1 <= forecast_hours <= 384:
+        raise ValueError(
+            f"Required Open-Meteo forecast horizon is "
+            f"{forecast_hours} hours. The configured maximum is 384 hours."
+        )
+
+    return forecast_hours
 
 
 def prepare_single_route(
@@ -346,7 +441,7 @@ def analyze_routes(
         for route in routes
     )
 
-    forecast_horizon_hours = calculate_required_forecast_hours(
+    forecast_horizon_hours = calculate_required_open_meteo_forecast_hours(
         departure_time=departure_time,
         slider_hours=slider_hours,
         max_route_duration_seconds=max_route_duration_seconds,
@@ -375,7 +470,7 @@ def analyze_routes(
     # 3. Evaluate every route's checkpoints concurrently
     # -------------------------------------------------
 
-    route_weather_results = evaluate_routes_weather(
+    route_weather_results = evaluate_routes_weather_open_meteo(
         route_checkpoints=[
             prepared_route["checkpoints"]
             for prepared_route in prepared_routes
@@ -384,7 +479,6 @@ def analyze_routes(
         departure_time=departure_time,
         hours=forecast_horizon_hours,
         heatmap_hours=slider_hours,
-        max_workers=16,
     )
 
 

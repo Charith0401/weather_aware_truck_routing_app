@@ -1,9 +1,13 @@
+from datetime import datetime, timedelta, timezone
 
-from datetime import datetime, timedelta
-
-from .weather_risk import evaluate_weather_risk
+from .weather_risk import (
+    evaluate_weather_risk,
+    evaluate_open_meteo_weather_risk,
+)
 
 from .google_weather import get_hourly_forecast
+from .open_meteo import get_bulk_hourly_forecasts
+
 import math
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -91,6 +95,107 @@ def find_matching_forecast_hour(
     return None
 
 
+def find_matching_open_meteo_forecast_hour(
+    estimated_arrival: str,
+    forecast_hours: list[dict],
+) -> dict | None:
+    """
+    Match Open-Meteo hourly data to a checkpoint ETA.
+
+    Wind:
+        Uses the instantaneous reading at the start of
+        the hour containing the ETA.
+
+    Precipitation:
+        Uses the preceding-hour accumulation whose interval
+        contains the ETA.
+
+    Returns a combined weather record compatible with
+    _normalize_open_meteo_hour().
+    """
+
+    arrival_time = _parse_timestamp(
+        estimated_arrival,
+        "estimated_arrival",
+    )
+
+    if not isinstance(forecast_hours, list):
+        raise TypeError("forecast_hours must be a list.")
+
+    # Build a lookup using Unix timestamps.
+    forecasts_by_time = {}
+
+    for forecast in forecast_hours:
+        if not isinstance(forecast, dict):
+            continue
+
+        
+        timestamp = forecast.get("time_unix")
+
+        if isinstance(timestamp, bool):
+            continue
+
+        if isinstance(timestamp, float):
+            if not math.isfinite(timestamp) or not timestamp.is_integer():
+                continue
+        elif not isinstance(timestamp, int):
+            continue
+
+        forecasts_by_time[int(timestamp)] = forecast
+
+
+    if not forecasts_by_time:
+        return None
+
+    # Open-Meteo timestamps are UTC Unix timestamps.
+    arrival_timestamp = arrival_time.timestamp()
+
+    # Beginning of the hour containing the ETA.
+    hour_start = (
+        math.floor(arrival_timestamp / 3600) * 3600
+    )
+
+    # Precipitation is accumulated over the preceding hour.
+    # Therefore, the record at the next hour represents
+    # precipitation during [hour_start, hour_start + 3600).
+    precipitation_timestamp = hour_start + 3600
+
+    wind_forecast = forecasts_by_time.get(hour_start)
+    precipitation_forecast = forecasts_by_time.get(
+        precipitation_timestamp
+    )
+
+    if wind_forecast is None and precipitation_forecast is None:
+        return None
+
+    return {
+        # Instantaneous measurement at the start of ETA hour.
+        "wind_speed_mph": (
+            wind_forecast.get("wind_speed_mph")
+            if wind_forecast is not None
+            else None
+        ),
+
+        # Accumulated measurements for the hour containing ETA.
+        "rain_inches_per_hour": (
+            precipitation_forecast.get("rain_inches_per_hour")
+            if precipitation_forecast is not None
+            else None
+        ),
+
+        "snowfall_inches_per_hour": (
+            precipitation_forecast.get("snowfall_inches_per_hour")
+            if precipitation_forecast is not None
+            else None
+        ),
+
+        # Useful metadata for debugging.
+        "wind_time_unix": hour_start,
+        "precipitation_interval_start_unix": hour_start,
+        "precipitation_interval_end_unix": precipitation_timestamp,
+    }
+
+
 def evaluate_checkpoint_weather(
     checkpoint: dict,
     forecast_hours: list[dict],
@@ -170,6 +275,230 @@ def evaluate_checkpoint_weather(
         "forecast_interval": forecast_interval,
         "weather_condition": weather_condition,
         "risk_assessment": risk_assessment,
+    }
+
+
+def evaluate_open_meteo_checkpoint_weather(
+    checkpoint: dict,
+    forecast_hours: list[dict],
+    load_weight_lbs: float,
+) -> dict:
+    """Evaluate one checkpoint using an Open-Meteo forecast."""
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError("checkpoint must be a dictionary.")
+
+    estimated_arrival = checkpoint.get("estimated_arrival")
+
+    if not estimated_arrival:
+        raise ValueError("Checkpoint is missing estimated_arrival.")
+
+    matching_forecast = find_matching_open_meteo_forecast_hour(
+        estimated_arrival=estimated_arrival,
+        forecast_hours=forecast_hours,
+    )
+
+    if matching_forecast is None:
+        risk_assessment = {
+            "overall_risk": "UNAVAILABLE",
+            "assessment_status": "UNAVAILABLE",
+            "wind": {
+                "speed_mph": None,
+                "risk": "UNAVAILABLE",
+            },
+            "precipitation": {
+                "type": "UNKNOWN",
+                "quantity": None,
+                "unit": "INCHES",
+                "risk": "UNAVAILABLE",
+            },
+            "reasons": [],
+            "issues": [
+                (
+                    "No Open-Meteo forecast data covers "
+                    f"the checkpoint arrival time: {estimated_arrival}."
+                )
+            ],
+        }
+
+        forecast_interval = None
+
+    else:
+        risk_assessment = evaluate_open_meteo_weather_risk(
+            matching_forecast,
+            load_weight_lbs,
+        )
+
+        interval_start = datetime.fromtimestamp(
+            matching_forecast["precipitation_interval_start_unix"],
+            tz=timezone.utc,
+        )
+
+        interval_end = datetime.fromtimestamp(
+            matching_forecast["precipitation_interval_end_unix"],
+            tz=timezone.utc,
+        )
+
+        forecast_interval = {
+            "startTime": interval_start.isoformat().replace("+00:00", "Z"),
+            "endTime": interval_end.isoformat().replace("+00:00", "Z"),
+        }
+
+    return {
+        "checkpoint": {
+            "sequence": checkpoint.get("sequence"),
+            "distance_from_origin_miles": checkpoint.get(
+                "distance_from_origin_miles"
+            ),
+            "latitude": checkpoint.get("latitude"),
+            "longitude": checkpoint.get("longitude"),
+            "estimated_arrival": estimated_arrival,
+        },
+        "forecast_interval": forecast_interval,
+        "weather_condition": None,
+        "risk_assessment": risk_assessment,
+    }
+
+
+def build_open_meteo_heatmap_forecasts(
+    forecast_hours: list[dict],
+    departure_time: str,
+    load_weight_lbs: float,
+    heatmap_hours: int = 48,
+) -> dict:
+    """
+    Build departure-relative heatmap forecasts from Open-Meteo data.
+    """
+
+    departure = _parse_timestamp(
+        departure_time,
+        "departure_time",
+    )
+
+    if (
+        isinstance(heatmap_hours, bool)
+        or not isinstance(heatmap_hours, int)
+        or not 1 <= heatmap_hours <= 48
+    ):
+        raise ValueError("heatmap_hours must be between 1 and 48.")
+
+    hourly_forecasts = []
+    covered_offsets = set()
+
+    for offset in range(heatmap_hours + 1):
+        target_time = departure + timedelta(hours=offset)
+
+        matching_forecast = find_matching_open_meteo_forecast_hour(
+            estimated_arrival=target_time.isoformat(),
+            forecast_hours=forecast_hours,
+        )
+
+        if matching_forecast is None:
+            continue
+
+        hourly_risk = evaluate_open_meteo_weather_risk(
+            matching_forecast,
+            load_weight_lbs,
+        )
+
+        rain = matching_forecast.get("rain_inches_per_hour")
+        snow = matching_forecast.get("snowfall_inches_per_hour")
+        wind_speed = matching_forecast.get("wind_speed_mph")
+
+        if rain is None or snow is None:
+            precipitation_type = "UNKNOWN"
+        elif rain > 0 and snow > 0:
+            precipitation_type = "RAIN_AND_SNOW"
+        elif rain > 0:
+            precipitation_type = "RAIN"
+        elif snow > 0:
+            precipitation_type = "SNOW"
+        else:
+            precipitation_type = "NONE"
+
+        interval_start = datetime.fromtimestamp(
+            matching_forecast["precipitation_interval_start_unix"],
+            tz=timezone.utc,
+        )
+
+        interval_end = datetime.fromtimestamp(
+            matching_forecast["precipitation_interval_end_unix"],
+            tz=timezone.utc,
+        )
+
+        # Keep the existing response structure used by the frontend.
+        hourly_forecasts.append({
+            "interval": {
+                "startTime": interval_start.isoformat().replace(
+                    "+00:00", "Z"
+                ),
+                "endTime": interval_end.isoformat().replace(
+                    "+00:00", "Z"
+                ),
+            },
+            "slider_offsets": [offset],
+
+            "weather_condition": {
+                "type": precipitation_type,
+                "description": None,
+            },
+
+            # These variables are not currently requested from Open-Meteo.
+            "temperature": None,
+
+            "wind": {
+                "speed": (
+                    {
+                        "value": wind_speed,
+                        "unit": "MILES_PER_HOUR",
+                    }
+                    if wind_speed is not None
+                    else None
+                )
+            },
+
+            "precipitation": {
+                "probability": {
+                    "type": precipitation_type,
+                },
+                "qpf": (
+                    {
+                        "quantity": rain,
+                        "unit": "INCHES",
+                    }
+                    if rain is not None
+                    else None
+                ),
+                "snowQpf": (
+                    {
+                        "quantity": snow,
+                        "unit": "INCHES",
+                    }
+                    if snow is not None
+                    else None
+                ),
+            },
+
+            "risk_assessment": hourly_risk,
+        })
+
+        covered_offsets.add(offset)
+
+    missing_offsets = [
+        offset
+        for offset in range(heatmap_hours + 1)
+        if offset not in covered_offsets
+    ]
+
+    return {
+        "hourly_forecasts": hourly_forecasts,
+        "heatmap_coverage": {
+            "status": "COMPLETE" if not missing_offsets else "PARTIAL",
+            "slider_hours": heatmap_hours,
+            "covered_positions": len(covered_offsets),
+            "total_positions": heatmap_hours + 1,
+            "missing_offsets": missing_offsets,
+        },
     }
 
 
@@ -504,7 +833,144 @@ def evaluate_routes_weather(
 
     return route_results
 
+def evaluate_routes_weather_open_meteo(
+    route_checkpoints: list[list[dict]],
+    load_weight_lbs: float,
+    departure_time: str,
+    hours: int,
+    heatmap_hours: int = 48,
+) -> list[dict]:
+    """
+    Evaluate multiple routes using one Open-Meteo bulk request.
 
+    Unlike the Google implementation, this does not require
+    a ThreadPoolExecutor because weather data is fetched in bulk.
+    """
+
+    if not isinstance(route_checkpoints, list):
+        raise TypeError("route_checkpoints must be a list.")
+
+    if any(not isinstance(group, list) for group in route_checkpoints):
+        raise TypeError("Each route's checkpoints must be a list.")
+
+    departure = _parse_timestamp(
+        departure_time,
+        "departure_time",
+    )
+
+    # Flatten all route checkpoint groups while preserving order.
+    all_checkpoints = [
+        checkpoint
+        for checkpoints in route_checkpoints
+        for checkpoint in checkpoints
+    ]
+
+    # Nothing to fetch if there are no checkpoints.
+    if not all_checkpoints:
+        return [
+            {
+                "checkpoint_count": 0,
+                "assessments": [],
+            }
+            for _ in route_checkpoints
+        ]
+
+    # Open-Meteo supports up to 1,000 locations in one request.
+    if len(all_checkpoints) > 1000:
+        raise ValueError(
+            "Too many checkpoints for one Open-Meteo request. "
+            "The maximum is 1,000 locations."
+        )
+
+    locations = [
+        (
+            checkpoint["latitude"],
+            checkpoint["longitude"],
+        )
+        for checkpoint in all_checkpoints
+    ]
+
+    evaluation_started = time.perf_counter()
+
+    # Fetch all checkpoint forecasts in one HTTP request.
+    bulk_forecasts = get_bulk_hourly_forecasts(
+        locations=locations,
+        departure_time=departure,
+        hours=hours,
+    )
+
+    if (
+        not isinstance(bulk_forecasts, list)
+        or len(bulk_forecasts) != len(all_checkpoints)
+    ):
+        raise RuntimeError(
+            "Open-Meteo returned an unexpected number of location forecasts."
+        )
+
+    all_assessments = []
+
+    # Each bulk forecast corresponds to the checkpoint at the same index.
+    for checkpoint, location_forecast in zip(
+        all_checkpoints,
+        bulk_forecasts,
+    ):
+        if not isinstance(location_forecast, dict):
+            raise RuntimeError(
+                "Open-Meteo returned an invalid location forecast."
+            )
+
+        forecast_hours = location_forecast.get("hourly", [])
+
+        assessment = evaluate_open_meteo_checkpoint_weather(
+            checkpoint=checkpoint,
+            forecast_hours=forecast_hours,
+            load_weight_lbs=load_weight_lbs,
+        )
+
+        heatmap_data = build_open_meteo_heatmap_forecasts(
+            forecast_hours=forecast_hours,
+            departure_time=departure_time,
+            load_weight_lbs=load_weight_lbs,
+            heatmap_hours=heatmap_hours,
+        )
+
+        assessment.update(heatmap_data)
+
+        all_assessments.append(assessment)
+
+    evaluation_seconds = time.perf_counter() - evaluation_started
+
+    logger.info(
+        (
+            "Open-Meteo weather evaluation completed | "
+            "routes=%d | "
+            "checkpoints=%d | "
+            "http_requests=1 | "
+            "evaluation_wall_seconds=%.2f"
+        ),
+        len(route_checkpoints),
+        len(all_checkpoints),
+        evaluation_seconds,
+    )
+
+    # Reconstruct the original route grouping.
+    route_results = []
+    cursor = 0
+
+    for checkpoints in route_checkpoints:
+        end = cursor + len(checkpoints)
+
+        route_assessments = all_assessments[cursor:end]
+
+        route_results.append({
+            "checkpoint_count": len(route_assessments),
+            "assessments": route_assessments,
+        })
+
+        cursor = end
+
+    return route_results
+    
 
 def evaluate_route_weather(
     checkpoints: list[dict],
